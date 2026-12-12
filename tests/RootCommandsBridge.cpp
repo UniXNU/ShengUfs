@@ -9,7 +9,7 @@
 #include "../TransferPoll.h"
 using IOReturn = uint32_t;
 constexpr IOReturn kIOReturnSuccess=0, kIOReturnError=0xe00002bc,
-  kIOReturnBadArgument=0xe00002c2, kIOReturnIOError=0xe00002ca,
+  kIOReturnBadArgument=0xe00002c2, kIOReturnUnsupported=0xe00002c7, kIOReturnIOError=0xe00002ca,
   kIOReturnBusy=0xe00002d5, kIOReturnTimeout=0xe00002d6, kIOReturnNotReady=0xe00002d8;
 #include "../RootTransportLayout.h"
 constexpr unsigned kMicrosecondScale=1;
@@ -27,6 +27,11 @@ static void hostWrite(unsigned offset, uint32_t value) { callback(1,offset,value
 static void cacheCivac(const void *start, size_t length) {
   callback(2,gHost.phys+uint64_t(static_cast<const uint8_t *>(start)-memory),length,const_cast<void *>(start));
 }
+static void cacheClean(const void *start, size_t length) {
+  callback(2,gHost.phys+uint64_t(static_cast<const uint8_t *>(start)-memory),length,const_cast<void *>(start));
+}
+static void ufsCoherentRelease() {}
+static void ufsCoherentAcquire() {}
 static void cacheInvalidate(const void *start, size_t length) {
   callback(3,gHost.phys+uint64_t(static_cast<const uint8_t *>(start)-memory),length,const_cast<void *>(start));
 }
@@ -59,6 +64,7 @@ void ufs_test_reset(Callback cb, uint64_t physical) {
   gHost={memory,physical,true,false,0,nullptr}; gRootDiagnostic=UfsRootDiagnostics{};
   gStoreOpen=gLogOpen=false; gStoreFirst=gStoreBlocks=gLogFirst=gLogBlocks=0;
   hostSlotGeometryRegionA(kRegionSlots); hostSlotsInit(kRegionSlots,nullptr); gHostPanic=false; gOutstanding=0;
+  gUfsCoherent=false;
 }
 void ufs_test_slots(unsigned count) { hostSlotGeometryRegionA(count); hostSlotsInit(count,nullptr); }
 unsigned ufs_test_slot_count() { return gSlotCount; }
@@ -66,6 +72,7 @@ int ufs_test_slot_take() { bool pooled; UfsSlot slot=hostSlotTake(&pooled); retu
 void ufs_test_slot_give(unsigned index) { hostSlotGive(ufsSlot(index),true); }
 uint32_t ufs_test_free_slots() { return gSlotFree; }
 void ufs_test_panic() { gHostPanic=true; }
+void ufs_test_set_coherent(int on) { gUfsCoherent = on != 0; }
 uint32_t ufs_test_scsi_slot(unsigned slot,uint8_t lun,const uint8_t *cdb,unsigned length,uint32_t bytes,uint32_t *scsi) {
   return hostScsiDir(ufsSlot(slot),lun,cdb,length,bytes?2U:0U,bytes,200000,scsi);
 }
