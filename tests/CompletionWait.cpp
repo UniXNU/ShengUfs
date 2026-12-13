@@ -87,9 +87,12 @@ int main ()
   assert (ufsWaitRange (0) == 0 && ufsWaitRange (49) == 0 && ufsWaitRange (50) == 1 && ufsWaitRange (99) == 1);
   assert (ufsWaitRange (100) == 2 && ufsWaitRange (199) == 2 && ufsWaitRange (200) == 3 && ufsWaitRange (399) == 3);
   assert (ufsWaitRange (400) == 4 && ufsWaitRange (~0ULL) == 4 && kUfsWaitRanges == 5);
-  // Adaptive spin cutoff at >= 6 busy slots.
+  // Adaptive spin cutoff at >= 6 busy slots (Legacy) and 8-queue ladder (MCQ).
   assert (ufsAdaptiveSpinTicks (200, 0) == 200 && ufsAdaptiveSpinTicks (200, 5) == 200);
   assert (ufsAdaptiveSpinTicks (200, 6) == 0 && ufsAdaptiveSpinTicks (200, 16) == 0);
   assert (ufsWaitStep (kUfsWaitSpin, true, true, false, 0, ufsAdaptiveSpinTicks (200, 6)) == UfsWaitStep::Sleep);
+  assert (ufsAdaptiveSpinTicksMcq (200, 0) == 200 && ufsAdaptiveSpinTicksMcq (200, 11) == 200);
+  assert (ufsAdaptiveSpinTicksMcq (200, 12) == 50 && ufsAdaptiveSpinTicksMcq (200, 23) == 50);
+  assert (ufsAdaptiveSpinTicksMcq (200, 24) == 0 && ufsAdaptiveSpinTicksMcq (200, 31) == 0);
   puts ("PASS: spin, paced, sleep, long command, preemption, zero budget, no interrupt, masked, timeout and wait ranges");
 }

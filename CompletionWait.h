@@ -32,6 +32,17 @@ static inline uint64_t ufsAdaptiveSpinTicks (uint64_t baseSpinTicks, uint32_t bu
   return busySlots >= kUfsAdaptiveSpinBusySlots ? 0ULL : baseSpinTicks;
 }
 
+// 8-queue UFSHCI 4.0 MCQ adaptive spin ladder: keep full spin below QD=12 so parallel queues
+// hit sub-100 us latency, trim to 1/4 for QD=12..23, and sleep immediately at >= 24.
+static constexpr uint32_t kUfsMcqSpinFullMax = 12;
+static constexpr uint32_t kUfsMcqSpinQuarterMax = 24;
+static inline uint64_t ufsAdaptiveSpinTicksMcq (uint64_t baseSpinTicks, uint32_t busySlots)
+{
+  if (busySlots < kUfsMcqSpinFullMax) return baseSpinTicks;
+  if (busySlots < kUfsMcqSpinQuarterMax) return baseSpinTicks >> 2;
+  return 0ULL;
+}
+
 // Completion time ranges of the log's wait histogram: under 50, 100, 200, 400 us, longer.
 static constexpr unsigned kUfsWaitRanges = 5;
 static inline unsigned ufsWaitRange (uint64_t us)
