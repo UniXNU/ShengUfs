@@ -122,7 +122,8 @@ and `pauses` shows the cost. Every command wait ends by its deadline (1 s read,
 ## Tests
 
 `tests/CompletionWait.cpp` drives the completion wait policy through the
-production poll loop. `tests/RootCommands.cpp` runs the production command code against a host model:
+production poll loop. `tests/UfsMcq.cpp` checks UFSHCI 4.0 MCQ register and
+queue-geometry helpers (`UfsMcq.h`). `tests/RootCommands.cpp` runs the production command code against a host model:
 per-slot entries, descriptors, tags and data, the pool, busy retries, the panic
 slot and the one-slot fallback. `tests/check_arm64_root_commands.py` runs it on
 QEMU's UFS controller at EL1 with real cache maintenance, including eight
@@ -141,3 +142,16 @@ network traffic with zero DMA allocation failures.
 
 The consuming kernel build compiles the driver. The board's
 `scripts/check-wifi-dma.py` checks window capacity and allocation boundaries.
+
+## UFSHCI 4.0 MCQ
+
+Controllers advertising `VER >= 0x400` and `CAP.MCQS` can run an 8-queue
+Multi-Circular Queue engine (`UfsMcq.h`) with per-CPU lock-free slot affinity,
+lock-free `CQTP == CQHP` completion checks, `OCQS` interrupt draining, and
+`TEST UNIT READY` verification with atomic rollback to Legacy Single Doorbell
+mode on failure.
+
+MCQ defaults to off (`UFS_MCQ_DEFAULT_ENABLE=0`) so SM8550 Legacy/coherent
+paths are unchanged; boards with UFSHCI 4.0 MCQ windows can enable it via
+`UFS_MCQ_DEFAULT_ENABLE=1` (with `UFS_MCQ_SQD_BASE` / `UFS_MCQ_VS_BASE`
+overrides) or boot-arg `native-ufs-mcq=1` (opt-out `native-ufs-mcq=0`).

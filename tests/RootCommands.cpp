@@ -178,9 +178,10 @@ int main()
   {
     // Coherent data-path mode: keeps UTRD + UCD cache-maintained (non-poisoning) while skipping dataBytes clean/invalidate.
     reset();
+    dataAcquired = false;
     assert(ufs_test_read(0,1,4,out.data())==0);
     const unsigned nonCohReadReleases = releases;
-    assert(nonCohReadReleases == 3);   // UTRD + UCD + data
+    assert(nonCohReadReleases == 2 && dataAcquired);   // UTRD + UCD cleaned; 64 B-aligned read data uses cacheInvalidate (dc ivac)
     reset();
     const unsigned beforeNop = releases;
     assert(ufs_test_nop()==0);
