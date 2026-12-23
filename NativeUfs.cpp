@@ -2078,6 +2078,120 @@ extern "C" int native_ufs_store_sync (void)
   storeAccount (&native_ufs_store_sync_ops, &native_ufs_store_sync_ticks, t0, 's', 0);
   return ok;
 }
+// ---- Hand the next boot back to slot a -----------------------------------------------------------------------------
+// The stock sheng ABL boots slot b once after bootctl arms it, but when its retry count reaches zero it stops in fastboot
+// instead of falling back to slot a. A normal macOS shutdown or restart therefore rewrites both GPT copies to the state
+// fastboot set_active a leaves: canonical slot type GUIDs and the slot-a attributes stock HyperOS boots with. Reads use
+// the ordinary path; every write goes through hostWriteAux4k with forced unit access, then SYNCHRONIZE CACHE.
+static const uint8_t kSlotBootAType[16] = { 0x86,0x7f,0x11,0x20,0x85,0xe9,0x57,0x43,0xb9,0xee,0x37,0x4b,0xc1,0xd8,0x48,0x7d };
+static const uint8_t kSlotBootBType[16] = { 0xd4,0x6c,0x03,0x77,0xd5,0x03,0xbb,0x42,0x8e,0xd1,0x37,0xe5,0xa8,0x8b,0xaa,0x34 };
+static const uint64_t kSlotBootAAttr = 0x0077000000000000ULL;
+static const uint64_t kSlotBootBAttr = 0x0002000000000000ULL;
+static uint8_t gSlotGptHeader[4096], gSlotGptBackup[4096], gSlotGptEntries[16384];
+
+static void slotPut32 (uint8_t *at, uint32_t value)
+{
+  at[0] = uint8_t (value); at[1] = uint8_t (value >> 8); at[2] = uint8_t (value >> 16); at[3] = uint8_t (value >> 24);
+}
+static bool slotNameIs (const uint8_t *entry, const char *name, unsigned length)
+{
+  for (unsigned i = 0; i < length; ++i)
+    if (entry[56 + 2 * i] != static_cast<uint8_t> (name[i]) || entry[57 + 2 * i] != 0) return false;
+  return entry[56 + 2 * length] == 0 && entry[57 + 2 * length] == 0;
+}
+// Patch the two slot entries in one entry array. 0 = both found, *changed says whether any byte differs.
+static int slotPatchEntries (uint8_t *entries, uint32_t count, uint32_t entrySize, uint64_t *oldA, uint64_t *oldB, bool *changed)
+{
+  if (entrySize != 128 || !count || count > 128 || count * entrySize > 16384) return 1;
+  bool a = false, b = false;
+  *changed = false;
+  for (uint32_t i = 0; i < count; ++i) {
+    uint8_t *entry = entries + i * entrySize;
+    if (slotNameIs (entry, "boot_a", 6)) {
+      if (a) return 2;
+      a = true;
+      *oldA = le64 (entry + 48);
+      if (memcmp (entry, kSlotBootAType, 16) != 0) { memcpy (entry, kSlotBootAType, 16); *changed = true; }
+      if (le64 (entry + 48) != kSlotBootAAttr) { uint64_t v = kSlotBootAAttr; for (unsigned j = 0; j < 8; ++j) entry[48 + j] = uint8_t (v >> (8 * j)); *changed = true; }
+    } else if (slotNameIs (entry, "boot_b", 6)) {
+      if (b) return 2;
+      b = true;
+      *oldB = le64 (entry + 48);
+      if (memcmp (entry, kSlotBootBType, 16) != 0) { memcpy (entry, kSlotBootBType, 16); *changed = true; }
+      if (le64 (entry + 48) != kSlotBootBAttr) { uint64_t v = kSlotBootBAttr; for (unsigned j = 0; j < 8; ++j) entry[48 + j] = uint8_t (v >> (8 * j)); *changed = true; }
+    }
+  }
+  return a && b ? 0 : 3;
+}
+static bool slotHeaderValid (const uint8_t *h, uint64_t current, uint64_t alternate, uint32_t *count, uint32_t *entrySize, uint64_t *entriesLba)
+{
+  const uint32_t headerBytes = le32 (h + 12);
+  if (le32 (h) != 0x20494645U || le32 (h + 4) != 0x54524150U || le32 (h + 8) != 0x00010000U || headerBytes < 92 || headerBytes > 4096 ||
+      le32 (h + 20) || le64 (h + 24) != current || le64 (h + 32) != alternate || rootCrc32 (h, headerBytes, true) != le32 (h + 16)) return false;
+  *count = le32 (h + 80); *entrySize = le32 (h + 84); *entriesLba = le64 (h + 72);
+  return *count && *count <= 128 && *entrySize == 128 && *entriesLba >= 2 && *entriesLba != current && *entriesLba != alternate;
+}
+extern "C" int native_ufs_part_find (const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks);
+
+// Returns 0 when slot a is ready for the stock bootloader (changed now or already so), else a stage code.
+extern "C" int native_ufs_slot_select_a (char *text, unsigned cap)
+{
+  if (text && cap) text[0] = 0;
+  if (!gHost.ready) { if (text && cap) snprintf (text, cap, "host not ready"); return 10; }
+  int rc = 0;
+  uint32_t bootLun = 0, bootBLun = 0;
+  uint64_t slotFirst = 0, slotBlocks = 0, otherFirst = 0, otherBlocks = 0;
+  uint64_t oldA = 0, oldB = 0, newA = 0, newB = 0;
+  auto report = [&] (const char *why) { if (text && cap) snprintf (text, cap, "%s lun=%u old a=%llx b=%llx", why, (unsigned) bootLun, (unsigned long long) oldA, (unsigned long long) oldB); };
+  // boot_a and boot_b live in the boot LUN's GPT, not in LUN 0. Find the LUN by partition name instead of assuming one.
+  if (!native_ufs_part_find ("boot_a", &bootLun, &slotFirst, &slotBlocks) ||
+      !native_ufs_part_find ("boot_b", &bootBLun, &otherFirst, &otherBlocks) || bootLun != bootBLun) {
+    rc = 9; report ("boot slot partitions not found"); goto done;
+  }
+  if (hostRead4k (uint8_t (bootLun), 1, 1, gSlotGptHeader) != kIOReturnSuccess) { rc = 11; report ("primary header read failed"); goto done; }
+  {
+    uint32_t count = 0, entrySize = 0; uint64_t entriesLba = 0;
+    const uint64_t backup = le64 (gSlotGptHeader + 32);
+    if (!backup || backup > 0xffffffffULL || !slotHeaderValid (gSlotGptHeader, 1, backup, &count, &entrySize, &entriesLba)) { rc = 12; report ("primary header invalid"); goto done; }
+    const uint32_t blocks = (count * entrySize + 4095) / 4096;
+    if (entriesLba + blocks > backup || blocks > 4) { rc = 13; report ("primary geometry invalid"); goto done; }
+    if (hostRead4k (uint8_t (bootLun), entriesLba, blocks, gSlotGptEntries) != kIOReturnSuccess) { rc = 14; report ("primary entries read failed"); goto done; }
+    if (rootCrc32 (gSlotGptEntries, count * entrySize) != le32 (gSlotGptHeader + 88)) { rc = 15; report ("primary entries CRC mismatch"); goto done; }
+    bool changedPrimary = false;
+    if (slotPatchEntries (gSlotGptEntries, count, entrySize, &oldA, &oldB, &changedPrimary) != 0) { rc = 16; report ("boot slot entries missing"); goto done; }
+    newA = kSlotBootAAttr; newB = kSlotBootBAttr;
+    if (hostRead4k (uint8_t (bootLun), backup, 1, gSlotGptBackup) != kIOReturnSuccess) { rc = 17; report ("backup header read failed"); goto done; }
+    uint32_t bCount = 0, bEntrySize = 0; uint64_t bEntriesLba = 0;
+    if (!slotHeaderValid (gSlotGptBackup, backup, 1, &bCount, &bEntrySize, &bEntriesLba) || bCount != count || bEntrySize != entrySize || bEntriesLba + blocks > backup) {
+      rc = 18; report ("backup header invalid"); goto done;
+    }
+    if (hostRead4k (uint8_t (bootLun), bEntriesLba, blocks, gScratch) != kIOReturnSuccess) { rc = 19; report ("backup entries read failed"); goto done; }
+    if (rootCrc32 (gScratch, bCount * bEntrySize) != le32 (gSlotGptBackup + 88)) { rc = 20; report ("backup entries CRC mismatch"); goto done; }
+    uint64_t bOldA = 0, bOldB = 0; bool changedBackup = false;
+    if (slotPatchEntries (gScratch, bCount, bEntrySize, &bOldA, &bOldB, &changedBackup) != 0 || bOldA != oldA || bOldB != oldB) { rc = 21; report ("backup slot entries mismatch"); goto done; }
+    if (!changedPrimary && !changedBackup) { if (text && cap) snprintf (text, cap, "already slot a: lun=%u a=%llx b=%llx", (unsigned) bootLun, (unsigned long long) oldA, (unsigned long long) oldB); goto done; }
+    const uint32_t primaryCrc = rootCrc32 (gSlotGptEntries, count * entrySize);
+    const uint32_t backupCrc = rootCrc32 (gScratch, bCount * bEntrySize);
+    slotPut32 (gSlotGptHeader + 88, primaryCrc);
+    slotPut32 (gSlotGptHeader + 16, 0);
+    slotPut32 (gSlotGptHeader + 16, rootCrc32 (gSlotGptHeader, le32 (gSlotGptHeader + 12)));
+    slotPut32 (gSlotGptBackup + 88, backupCrc);
+    slotPut32 (gSlotGptBackup + 16, 0);
+    slotPut32 (gSlotGptBackup + 16, rootCrc32 (gSlotGptBackup, le32 (gSlotGptBackup + 12)));
+    // Entries first, headers last. Write without FUA; one cache sync closes the sequence.
+    if (hostWriteAux4k (uint8_t (bootLun), bEntriesLba, blocks, gScratch, false) != kIOReturnSuccess) { rc = 22; report ("backup entries write failed"); goto done; }
+    if (hostWriteAux4k (uint8_t (bootLun), entriesLba, blocks, gSlotGptEntries, false) != kIOReturnSuccess) { rc = 23; report ("primary entries write failed"); goto done; }
+    if (hostWriteAux4k (uint8_t (bootLun), backup, 1, gSlotGptBackup, false) != kIOReturnSuccess) { rc = 24; report ("backup header write failed"); goto done; }
+    if (hostWriteAux4k (uint8_t (bootLun), 1, 1, gSlotGptHeader, false) != kIOReturnSuccess) { rc = 25; report ("primary header write failed"); goto done; }
+    if (hostSyncCacheLun (uint8_t (bootLun)) != kIOReturnSuccess) { rc = 26; report ("GPT written but cache sync failed"); goto done; }
+    if (text && cap) snprintf (text, cap, "GPT restored: lun=%u old a=%llx b=%llx new a=%llx b=%llx", (unsigned) bootLun, (unsigned long long) oldA, (unsigned long long) oldB,
+                               (unsigned long long) newA, (unsigned long long) newB);
+  }
+done:
+  return rc;
+}
+
+
 
 extern "C" int native_ufs_query_desc (uint8_t idn, uint8_t index, void *dst, uint32_t max_bytes, uint32_t *actual_bytes)
 {
@@ -3539,6 +3653,13 @@ bool NativeUfs::startRoot (IOService *provider)
   }
   gStoreGeometry = { true, layout->userdataFirst, layout->userdataLast, layout->imageBytes, layout->gptEntriesLba,
                      layout->gptHeaderCrc, layout->gptEntriesCrc, layout->gptEntryCount };
+  // The bootloader has already loaded this kernel from slot b. Put both GPT copies back to slot a now, so any later
+  // shutdown, restart, panic or power loss returns to Android without depending on the stock ABL's retry fallback.
+  {
+    char slotText[160];
+    const int slotRc = native_ufs_slot_select_a (slotText, sizeof slotText);
+    IOLog ("NativeUfs: slot restore rc=%d %s\n", slotRc, slotText);
+  }
   gRootObjects = layout->objects;
   for (unsigned i = 0; i < layout->objects; ++i) gRootObject[i] = layout->object[i];
   gRootObjectBase = layout->userdataFirst * 4096ULL;

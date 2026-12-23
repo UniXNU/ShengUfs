@@ -645,12 +645,14 @@ static IOReturn hostReadRuns (uint8_t lun, const UfsReadRun *runs, unsigned coun
   return result;
 }
 
-// ---- Persistent store and log windows ------------------------------------------------------------------------------
-// The only place this driver writes. At most two windows of 4096-byte LBAs on LUN 0 (the Data store and the diagnostic log),
-// each opened once by its integration after it has proved that the window lies inside the userdata partition and clear of the
-// root image; every write is checked against them again here, so nothing outside them can be written even if a caller is wrong.
-static bool gStoreOpen = false, gLogOpen = false;
-static uint64_t gStoreFirst = 0, gStoreBlocks = 0, gLogFirst = 0, gLogBlocks = 0;
+// ---- Persistent store, log and one-shot GPT windows -----------------------------------------------------------------
+// The only place this driver writes. The Data store and diagnostic log are each opened once by their integration after it
+// has proved that the window lies inside the userdata partition and clear of the root image; every write is checked against
+// them again here. A third, one-range window is opened by native_ufs_slot_select_a for the validated primary and backup GPT
+// entry arrays and headers so early boot hands the next boot back to slot a; it is closed after each validated write.
+static bool gStoreOpen = false, gLogOpen = false, gAuxOpen = false, gAuxUsed = false;
+static uint64_t gStoreFirst = 0, gStoreBlocks = 0, gLogFirst = 0, gLogBlocks = 0, gAuxFirst = 0, gAuxBlocks = 0;
+static uint8_t gAuxLun = 0;
 
 static bool hostLogOpen (uint64_t first, uint64_t blocks)
 {
@@ -662,10 +664,11 @@ static bool hostLogOpen (uint64_t first, uint64_t blocks)
   return true;
 }
 
-static bool hostInWindow (uint64_t lba, uint32_t blocks)
+static bool hostInWindow (uint8_t lun, uint64_t lba, uint32_t blocks)
 {
-  if (gStoreOpen && lba >= gStoreFirst && lba - gStoreFirst < gStoreBlocks && blocks <= gStoreBlocks - (lba - gStoreFirst)) return true;
-  return gLogOpen && lba >= gLogFirst && lba - gLogFirst < gLogBlocks && blocks <= gLogBlocks - (lba - gLogFirst);
+  if (lun == 0 && gStoreOpen && lba >= gStoreFirst && lba - gStoreFirst < gStoreBlocks && blocks <= gStoreBlocks - (lba - gStoreFirst)) return true;
+  if (lun == 0 && gLogOpen && lba >= gLogFirst && lba - gLogFirst < gLogBlocks && blocks <= gLogBlocks - (lba - gLogFirst)) return true;
+  return gAuxOpen && lun == gAuxLun && lba >= gAuxFirst && lba - gAuxFirst < gAuxBlocks && blocks <= gAuxBlocks - (lba - gAuxFirst);
 }
 
 static bool hostStoreOpen (uint64_t first, uint64_t blocks)
@@ -678,10 +681,26 @@ static bool hostStoreOpen (uint64_t first, uint64_t blocks)
   return true;
 }
 
-// WRITE(10) of `blocks` 4096-byte blocks from src to lba on LUN 0; iterative (no kernel-stack PRD array or recursion).
+static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const void *src, bool fua);
+
+// Write one caller-validated range through the same WRITE(10)/FUA path as the store and log windows.
+static IOReturn hostWriteAux4k (uint8_t lun, uint64_t lba, uint32_t blocks, const void *src, bool fua = false)
+{
+  if (gAuxOpen || lun > 5 || !blocks || lba > 0xffffffffULL || blocks > 0xffffffffULL - lba) return kIOReturnBadArgument;
+  gAuxLun = lun;
+  gAuxFirst = lba;
+  gAuxBlocks = blocks;
+  gAuxOpen = true;
+  gAuxUsed = true;
+  const IOReturn status = hostWrite4k (lun, lba, blocks, src, fua);
+  gAuxOpen = false;
+  return status;
+}
+
+// WRITE(10) of `blocks` 4096-byte blocks from src to lba on a LUN inside an open write window; iterative (no kernel-stack PRD array or recursion).
 static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const void *src, bool fua = false)
 {
-  if (!gHost.ready || !src || !blocks || blocks > kXferMax / 4096 || lun != 0 || !hostInWindow (lba, blocks)) {
+  if (!gHost.ready || !src || !blocks || blocks > kXferMax / 4096 || lun > 5 || !hostInWindow (lun, lba, blocks)) {
     return kIOReturnBadArgument;
   }
   uint32_t done = 0;
@@ -705,7 +724,7 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
     uint32_t scsi = 0;
     IOReturn status;
     for (unsigned attempt = 0;; ++attempt) {
-      status = hostScsiDir (slot, 0, cdb, 10, 1, chunk * 4096U, 15000000, &scsi, nullptr, prds, prds ? curSrc : nullptr);
+      status = hostScsiDir (slot, lun, cdb, 10, 1, chunk * 4096U, 15000000, &scsi, nullptr, prds, prds ? curSrc : nullptr);
       if (!hostRetryable (status, scsi, attempt)) break;
     }
     hostSlotGive (slot, pooled);
@@ -716,20 +735,27 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
 }
 
 // SYNCHRONIZE CACHE(10) for the whole LUN: every write that completed before this call is on the medium when it returns.
-static IOReturn hostSyncCache (void)
+static IOReturn hostSyncCacheLun (uint8_t lun)
 {
-  if (!gHost.ready || (!gStoreOpen && !gLogOpen)) return kIOReturnNotReady;
+  if (!gHost.ready || lun > 5) return kIOReturnNotReady;
+  const bool storeOrLog = lun == 0 && (gStoreOpen || gLogOpen);
+  if (!storeOrLog && !(gAuxUsed && gAuxLun == lun)) return kIOReturnNotReady;
   bool pooled;
   const UfsSlot slot = hostSlotTake (&pooled);
   uint8_t cdb[10] = { 0x35 };
   uint32_t scsi = 0;
   IOReturn status;
   for (unsigned attempt = 0;; ++attempt) {
-    status = hostScsiDir (slot, 0, cdb, 10, 0, 0, 10000000, &scsi);
+    status = hostScsiDir (slot, lun, cdb, 10, 0, 0, 10000000, &scsi);
     if (!hostRetryable (status, scsi, attempt)) break;
   }
   hostSlotGive (slot, pooled);
   return status;
+}
+
+static IOReturn hostSyncCache (void)
+{
+  return hostSyncCacheLun (0);
 }
 
 // Runtime UFS Read Descriptor (opcode 0x01) on a pooled slot: safe alongside active block I/O.
