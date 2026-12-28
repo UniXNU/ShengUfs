@@ -2070,6 +2070,39 @@ extern "C" int native_ufs_store_write_cached (uint64_t rel, uint32_t blocks, con
   return storeWrite (rel, blocks, src, false);
 }
 
+struct NativeUfsStoreWriteRun { uint64_t rel; uint32_t blocks; const void *src; };
+extern "C" volatile uint32_t native_ufs_writev_enabled = 1;
+static int storeWritev (const NativeUfsStoreWriteRun *runs, uint32_t count, bool fua)
+{
+  if (storeMode () != 2 || !gStoreRegionBlocks || !runs || !count || count > 16) return 0;
+  if (!__atomic_load_n (&native_ufs_writev_enabled, __ATOMIC_ACQUIRE)) {
+    for (uint32_t i = 0; i < count; ++i) if (!storeWrite (runs[i].rel, runs[i].blocks, runs[i].src, fua)) return 0;
+    return 1;
+  }
+  UfsWriteRun abs[16];
+  uint32_t total = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const NativeUfsStoreWriteRun &r = runs[i];
+    if (!r.src || !r.blocks || r.rel >= gStoreRegionBlocks || r.blocks > gStoreRegionBlocks - r.rel) return 0;
+    abs[i] = UfsWriteRun{gStoreRegionFirst + r.rel, r.blocks, r.src};
+    total += r.blocks;
+  }
+  const uint64_t t0 = mach_absolute_time ();
+  const int ok = hostWriteRuns (0, abs, count, fua) == kIOReturnSuccess ? 1 : 0;
+  storeAccount (&native_ufs_store_wr_ops, &native_ufs_store_wr_ticks, t0, 'w', total);
+  return ok;
+}
+
+extern "C" int native_ufs_store_writev (const NativeUfsStoreWriteRun *runs, uint32_t count)
+{
+  return storeWritev (runs, count, true);
+}
+
+extern "C" int native_ufs_store_writev_cached (const NativeUfsStoreWriteRun *runs, uint32_t count)
+{
+  return storeWritev (runs, count, false);
+}
+
 extern "C" int native_ufs_store_sync (void)
 {
   if (storeMode () != 2 || !gStoreRegionBlocks) return 0;

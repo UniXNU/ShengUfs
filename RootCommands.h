@@ -594,7 +594,7 @@ static bool hostSlotTryTake (UfsSlot *slot, bool *pooled)
 // that cannot go this way (larger than one command, no slot free, its issue or completion failed) is read on its own by hostRead4k, with
 // that path's retries. Every run is checked before anything is issued.
 struct UfsReadRun { uint64_t lba; uint32_t blocks; void *dst; };
-static constexpr unsigned kReadPipe = 4;
+static constexpr unsigned kReadPipe = 8;
 static IOReturn hostReadRuns (uint8_t lun, const UfsReadRun *runs, unsigned count)
 {
   if (!gHost.ready || (count && !runs)) return kIOReturnBadArgument;
@@ -713,6 +713,60 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
     done += chunk;
   }
   return kIOReturnSuccess;
+}
+
+// Several WRITE(10)s of one caller in flight together (pipelined DirectDisk writev path): up to kWritePipe runs are issued,
+// each on its own slot, before the first is awaited. Mirrors hostReadRuns; any run that cannot go in parallel falls back to hostWrite4k.
+struct UfsWriteRun { uint64_t lba; uint32_t blocks; const void *src; };
+static constexpr unsigned kWritePipe = 8;
+static IOReturn hostWriteRuns (uint8_t lun, const UfsWriteRun *runs, unsigned count, bool fua = false)
+{
+  if (!gHost.ready || lun != 0 || (count && !runs)) return kIOReturnBadArgument;
+  for (unsigned i = 0; i < count; ++i) {
+    if (!runs[i].src || !runs[i].blocks || !hostInWindow (runs[i].lba, runs[i].blocks)) return kIOReturnBadArgument;
+  }
+  IOReturn result = kIOReturnSuccess;
+  for (unsigned base = 0; base < count; base += kWritePipe) {
+    const unsigned n = count - base < kWritePipe ? count - base : kWritePipe;
+    UfsSlot slot[kWritePipe];
+    bool pooled[kWritePipe] = {}, inFlight[kWritePipe] = {}, zeroCopy[kWritePipe] = {};
+    uint64_t deadline[kWritePipe] = {};
+    uint32_t scsi[kWritePipe] = {};
+    for (unsigned i = 0; i < n; ++i) {
+      const UfsWriteRun &r = runs[base + i];
+      if (r.blocks > kXferMax / 4096) continue;
+      const unsigned prds = hostBuildPrdsToTable (r.src, uint64_t (r.blocks) * 4096, nullptr);
+      if (!prds && r.blocks > kDataMax / 4096) continue;
+      if (i == 0) slot[i] = hostSlotTake (&pooled[i]);
+      else if (!hostSlotTryTake (&slot[i], &pooled[i])) continue;
+      gRootDiagnostic.lba = r.lba;
+      __atomic_fetch_add (prds ? &gDirectCommands : &gStagedCommands, 1, __ATOMIC_RELAXED);
+      if (!prds) memcpy (slot[i].data, r.src, r.blocks * 4096U);
+      const uint8_t cdb[10] = { 0x2a, uint8_t (fua ? 0x08 : 0), uint8_t (r.lba >> 24), uint8_t (r.lba >> 16),
+                                uint8_t (r.lba >> 8), uint8_t (r.lba), 0, uint8_t (r.blocks >> 8), uint8_t (r.blocks), 0 };
+      if (hostScsiIssue (slot[i], 0, cdb, 10, 1, r.blocks * 4096U, 15000000, &deadline[i], &scsi[i], nullptr, prds,
+                         prds ? r.src : nullptr) == kIOReturnSuccess) {
+        inFlight[i] = true;
+        zeroCopy[i] = prds != 0;
+      } else {
+        hostSlotGive (slot[i], pooled[i]);
+      }
+    }
+    for (unsigned i = 0; i < n; ++i) {
+      if (!inFlight[i]) continue;
+      const UfsWriteRun &r = runs[base + i];
+      const IOReturn status = hostScsiAwait (slot[i], 0, r.blocks * 4096U, deadline[i], &scsi[i], zeroCopy[i] ? r.src : nullptr, 1);
+      hostSlotGive (slot[i], pooled[i]);
+      if (status != kIOReturnSuccess) inFlight[i] = false;
+    }
+    for (unsigned i = 0; i < n; ++i) {
+      if (inFlight[i]) continue;
+      const UfsWriteRun &r = runs[base + i];
+      const IOReturn status = hostWrite4k (0, r.lba, r.blocks, r.src, fua);
+      if (status != kIOReturnSuccess && result == kIOReturnSuccess) result = status;
+    }
+  }
+  return result;
 }
 
 // SYNCHRONIZE CACHE(10) for the whole LUN: every write that completed before this call is on the medium when it returns.
