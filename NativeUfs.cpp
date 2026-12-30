@@ -29,6 +29,7 @@ extern const uint8_t verified_root_key[];
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
 #include <kern/thread_call.h>
+#include <sys/errno.h>
 #include <IOKit/IOLocks.h>
 extern "C" {
 #include <kern/ast.h>   // ast_pending: no C linkage block of its own
@@ -1432,11 +1433,16 @@ static void hostBusRelease (thread_call_param_t, thread_call_param_t)
   IOLockLock (gBusLock);
   __atomic_store_n (&gBusOn, 0U, __ATOMIC_SEQ_CST);
   // A command that came meanwhile saw the votes on, or waits for the lock and casts them again.
-  const bool off = hostBusIdle () && native_ufs_bus_vote (0) == 0;
-  if (off) native_ufs_bus_votes[1] = native_ufs_bus_votes[1] + 1;
+  const bool idle = hostBusIdle ();
+  const int error = idle ? native_ufs_bus_vote (0) : 0;
+  if (idle && !error) native_ufs_bus_votes[1] = native_ufs_bus_votes[1] + 1;
   else __atomic_store_n (&gBusOn, 1U, __ATOMIC_SEQ_CST);
   IOLockUnlock (gBusLock);
-  if (!off) hostBusArm (20 * kBusIdleNs);
+  // Not there yet: the interconnect starts later than the disk. Any other error leaves the votes on for good: a transfer the resource
+  // manager does not answer takes 200 ms, too long to repeat in front of commands.
+  if (error == -ENODEV || error == -ENOENT) hostBusArm (20 * kBusIdleNs);
+  else if (!idle) hostBusArm (kBusIdleNs);
+  else if (error) IOLog ("native-ufs: bus votes stay on, error %d\n", error);
 }
 
 static void hostBusHold (void)
@@ -1446,13 +1452,14 @@ static void hostBusHold (void)
   if (__atomic_load_n (&gBusOn, __ATOMIC_SEQ_CST) || gHostPanic || !preemption_enabled ()) return;
   IOLockLock (gBusLock);
   const bool cast = !__atomic_load_n (&gBusOn, __ATOMIC_SEQ_CST);
+  int error = 0;
   if (cast) {
-    (void) native_ufs_bus_vote (1);
+    error = native_ufs_bus_vote (1);
     native_ufs_bus_votes[0] = native_ufs_bus_votes[0] + 1;
     __atomic_store_n (&gBusOn, 1U, __ATOMIC_SEQ_CST);
   }
   IOLockUnlock (gBusLock);
-  if (cast) hostBusArm (kBusIdleNs);
+  if (cast && !error) hostBusArm (kBusIdleNs);
 }
 
 static void hostEnableBusVotes (void)
