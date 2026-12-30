@@ -2337,8 +2337,13 @@ extern "C" int native_ufs_log_open (uint64_t *firstLba, uint64_t *blocks, const 
   else {
     uint64_t partition = gStoreGeometry.last - gStoreGeometry.first + 1;
     uint64_t imageBlocks = (gStoreGeometry.imageBytes + 4095) / 4096;
-    if (reserveBlocks () < kLogReserveBlocks + kExportBlocks) reason = "reserve too small for the log";
-    else if (partition - reserveBlocks () < imageBlocks + 1024) reason = "overlaps the root image";
+    const uint64_t reserve = reserveBlocks ();
+    // Keep every subtraction non-negative: the log/export window must fit in
+    // the partition and the reserve must leave the root image plus its guard.
+    if (reserve < kLogReserveBlocks + kExportBlocks) reason = "reserve too small for the log";
+    else if (reserve >= partition) reason = "reserve covers the partition";
+    else if (partition - reserve < imageBlocks + 1024) reason = "overlaps the root image";
+    else if (partition < kLogReserveBlocks + kExportBlocks) reason = "log window outside the partition";
     else {
       uint64_t first = gStoreGeometry.last + 1 - kLogReserveBlocks;
       // One write window covers the export region and the log: [first - kExportBlocks, first + kLogReserveBlocks).
