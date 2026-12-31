@@ -309,6 +309,46 @@ int main()
     reset(Fault::Fatal);
     assert(ufs_test_read_runs(0,runs,3)!=0 && ufs_test_poisoned());
   }
+
+  // A large contiguous store read whose target cannot use a direct PRD should
+  // use the existing multi-run pipeline only when explicitly opted in.
+  {
+    constexpr unsigned step = kDataMax / 4096;
+    constexpr uint32_t pool = (1U << (kRegionSlots - 1)) - 1;
+    // Both opt-in and default exercise the same real command engine.
+    auto readContiguous = [](uint64_t lba,uint32_t blocks,void *dst,bool enable) {
+      return hostReadContiguous(0,lba,blocks,dst,enable);
+    };
+    std::vector<uint8_t> b(4*kDataMax+4096);
+    reset();
+    const uint64_t beforeBatches=gStoreStagedPipeBatches;
+    assert(readContiguous(1,4*step,b.data(),false)==kIOReturnSuccess && gStoreStagedPipeBatches==beforeBatches);
+    assert(std::all_of(b.begin(),b.begin()+4*kDataMax,[](uint8_t x){return x==0x7b;}));
+    reset();b.assign(b.size(),0);
+    assert(readContiguous(1,4*step+1,b.data(),true)==kIOReturnSuccess && gStoreStagedPipeBatches==beforeBatches+1);
+    for(unsigned k=0;k<4;k++) assert(std::all_of(b.begin()+k*kDataMax,b.begin()+(k+1)*kDataMax,[k](uint8_t x){return x==uint8_t(0x7b+k);}));
+    assert(b[4*kDataMax]==0x7b && b.back()==0x7b && ufs_test_free_slots()==pool);
+    reset();std::fill(b.begin(),b.end(),0);
+    assert(readContiguous(1,step,b.data(),true)==kIOReturnSuccess && b[0]==0x7b && b[kDataMax-1]==0x7b && gStoreStagedPipeBatches==beforeBatches+1);
+    std::vector<int> held;
+    while(__builtin_popcount(ufs_test_free_slots())>1)held.push_back(ufs_test_slot_take());
+    const unsigned freeSlot=unsigned(__builtin_ctz(ufs_test_free_slots()));
+    assert(readContiguous(1,4*step,b.data(),true)==kIOReturnSuccess);
+    assert(std::all_of(b.begin(),b.begin()+4*kDataMax,[freeSlot](uint8_t x){return x==uint8_t(0x7b+freeSlot);}));
+    for(int h:held)ufs_test_slot_give(unsigned(h));
+    assert(ufs_test_free_slots()==pool);
+    reset(Fault::Busy);busyLeft=1;
+    assert(readContiguous(1,4*step,b.data(),true)==kIOReturnSuccess && busyLeft==0 && ufs_test_free_slots()==pool);
+    reset();auto before=writes;
+    assert(readContiguous(0xffffffffULL,2,b.data(),true)==kIOReturnBadArgument && writes==before);
+    assert(readContiguous(1,0,b.data(),true)==kIOReturnBadArgument && writes==before);
+    assert(readContiguous(1,1,nullptr,true)==kIOReturnBadArgument && writes==before);
+    reset(Fault::Fatal);
+    assert(readContiguous(1,4*step,b.data(),true)!=kIOReturnSuccess && ufs_test_poisoned());
+    // Once quarantined, the following call must not ring the controller.
+    before=writes;assert(readContiguous(1,step,b.data(),true)!=kIOReturnSuccess && writes==before);
+    puts("PASS: opt-in staged contiguous reads, serial default, tail, slot pressure, retry, bounds and fatal");
+  }
   // Non-quarantining QSEE RPMB pass-through (LU 0xC4, SECURITY PROTOCOL IN/OUT 0xEC/0x0001).
   {
     static constexpr uint32_t kPool = (1U << (kRegionSlots - 1)) - 1;

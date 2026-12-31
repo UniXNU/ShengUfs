@@ -646,6 +646,42 @@ static IOReturn hostReadRuns (uint8_t lun, const UfsReadRun *runs, unsigned coun
   return result;
 }
 
+static uint64_t gStoreStagedPipeBatches = 0;
+
+// Optional contiguous-store acceleration. Reuse the already bounded read-runs
+// engine, but only when the normal large request cannot use a direct PRD.
+// Do not split an eligible direct transfer, and never pipeline a panic read.
+static IOReturn hostReadContiguous (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst, bool enabled)
+{
+  if (!gHost.ready || !dst || !blocks || lba > 0xffffffffULL - (blocks - 1)) return kIOReturnBadArgument;
+  if (!enabled || gHostPanic || gSlotCount <= 2) return hostRead4k (lun, lba, blocks, dst);
+  constexpr uint32_t staged = kDataMax / 4096, maximum = kXferMax / 4096;
+  for (uint32_t done = 0; done < blocks;) {
+    const uint32_t remaining = blocks - done;
+    uint32_t chunk = remaining < maximum ? remaining : maximum;
+    uint8_t *at = static_cast<uint8_t *> (dst) + uint64_t (done) * 4096;
+    IOReturn status;
+    if (chunk > staged && !hostBuildPrdsToTable (at, uint64_t (chunk) * 4096, nullptr)) {
+      UfsReadRun runs[kReadPipe];
+      unsigned count = 0;
+      uint32_t offset = 0;
+      while (offset < chunk && count < kReadPipe) {
+        const uint32_t n = chunk - offset < staged ? chunk - offset : staged;
+        runs[count++] = UfsReadRun{lba + done + offset, n, at + uint64_t (offset) * 4096};
+        offset += n;
+      }
+      __atomic_fetch_add (&gStoreStagedPipeBatches, 1, __ATOMIC_RELAXED);
+      status = hostReadRuns (lun, runs, count);
+      chunk = offset;
+    } else {
+      status = hostRead4k (lun, lba + done, chunk, at);
+    }
+    if (status != kIOReturnSuccess) return status;
+    done += chunk;
+  }
+  return kIOReturnSuccess;
+}
+
 // ---- Persistent store and log windows ------------------------------------------------------------------------------
 // The only place this driver writes. At most two windows of 4096-byte LBAs on LUN 0 (the Data store and the diagnostic log),
 // each opened once by its integration after it has proved that the window lies inside the userdata partition and clear of the
