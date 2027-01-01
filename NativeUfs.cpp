@@ -1119,6 +1119,7 @@ static bool hostInterruptMode (void) { return gIrqMode && !gHostPanic; }
 static uint64_t gSpinTicks = 0;
 static uint32_t gSpinTicksUs = ~0U;
 static uint32_t gWaitMode = kUfsWaitSpin;   // boot-arg native-ufs-wait (CompletionWait.h)
+static uint32_t gSpinBusySlots = kUfsAdaptiveSpinBusySlots;   // boot-arg native-ufs-spin-busy-slots
 // Completion wait statistics, for the log (native_ufs_stats_text).
 // A paced pause is IODelay (2). XNU's delay spins only when the delay is shorter than the idle exit latency the CPU was registered with
 // (ml_delay_should_spin, from ml_processor_info_t.powergate_latency); on a CPU registered without one it blocks the thread on a timer,
@@ -1144,7 +1145,8 @@ static void hostWaitCompletion (unsigned slot, uint32_t seen, uint64_t started)
   const bool canBlock = preemption_enabled ();   // interrupts on and preemption level 0
   // A stale read after a migration only moves the switch to sleeping by one pause.
   const bool preemptPending = canBlock && (*ast_pending () & AST_PREEMPTION) != 0;
-  const uint64_t effSpin = ufsAdaptiveSpinTicks (gSpinTicks, __atomic_load_n (&gSlotsBusy, __ATOMIC_RELAXED));
+  const uint64_t effSpin = ufsAdaptiveSpinTicks (gSpinTicks, __atomic_load_n (&gSlotsBusy, __ATOMIC_RELAXED),
+                                                 __atomic_load_n (&gSpinBusySlots, __ATOMIC_RELAXED));
   const UfsWaitStep step = ufsWaitStep (gWaitMode, hostInterruptMode (), canBlock, preemptPending, now - started, effSpin);
   if (step == UfsWaitStep::Spin) {
     __builtin_arm_wfe ();
@@ -1159,7 +1161,7 @@ static void hostWaitCompletion (unsigned slot, uint32_t seen, uint64_t started)
     __atomic_fetch_add (&gWaitPauseTicks, mach_absolute_time () - now, __ATOMIC_RELAXED);
     return;
   }
-  if (preemptPending && gWaitMode == kUfsWaitSpin && now - started < gSpinTicks) __atomic_fetch_add (&gWaitYields, 1, __ATOMIC_RELAXED);
+  if (preemptPending && gWaitMode == kUfsWaitSpin && now - started < effSpin) __atomic_fetch_add (&gWaitYields, 1, __ATOMIC_RELAXED);
   __atomic_store_n (&gSlotDoneAt[slot], 0, __ATOMIC_RELAXED);
   assert_wait_timeout ((event_t) (uintptr_t) &gSlotGen[slot], THREAD_UNINT, 1000, NSEC_PER_USEC);
   if (hostCompletionCount (slot) != seen) {
@@ -1399,9 +1401,12 @@ static bool probeUfsCoherence (unsigned regionSlots, unsigned entries, bool wide
 static void hostEnableInterrupt (void)
 {
   if (gIrqMode || !&armcpu_spi_attach || !&armcpu_spi_mask) return;
-  uint32_t mode = kUfsWaitSpin, spinUs = 0;
+  uint32_t mode = kUfsWaitSpin, spinUs = 0, spinBusySlots = kUfsAdaptiveSpinBusySlots;
   if (PE_parse_boot_argn ("native-ufs-wait", &mode, sizeof (mode)) && mode <= kUfsWaitSleep) gWaitMode = mode;
   if (PE_parse_boot_argn ("native-ufs-spin-us", &spinUs, sizeof (spinUs))) gSpinUs = spinUs;
+  if (PE_parse_boot_argn ("native-ufs-spin-busy-slots", &spinBusySlots, sizeof (spinBusySlots))) {
+    __atomic_store_n (&gSpinBusySlots, spinBusySlots > kSlots ? kSlots : spinBusySlots, __ATOMIC_RELAXED);
+  }
   if (armcpu_spi_attach (kUfsIrq, false, hostInterrupt, nullptr, nullptr, nullptr) != kIOReturnSuccess) return;
   hostWrite (0x24, 1);                      // UTRCE only
   if (armcpu_spi_mask (kUfsIrq, false) != kIOReturnSuccess) { hostWrite (0x24, 0); return; }
