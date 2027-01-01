@@ -1425,7 +1425,7 @@ static void hostConfigureAutoHibern8 (void)
   const uint32_t cap = read32 (gHost.hc, 0x00);
   const bool supported = (cap & kUfsCapAutoHibern8) != 0U;
   __atomic_store_n (&gUfsAh8Cap, supported ? 1U : 0U, __ATOMIC_RELEASE);
-  uint32_t ah8Ms = 0;
+  uint32_t ah8Ms = 50;
   PE_parse_boot_argn ("native-ufs-ah8", &ah8Ms, sizeof (ah8Ms));
   if (ah8Ms > kUfsAhitMaxMs) ah8Ms = kUfsAhitMaxMs;
   if (supported && ah8Ms > 0U) {
