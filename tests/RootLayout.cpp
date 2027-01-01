@@ -70,6 +70,35 @@ int main(int argc,char **argv) {
   expect([]{entries[0]=0;},false,0);
   expect([]{memcpy(entries+128,entries,128);},false,0);
   expect([]{memcpy(entries+128,entries,128);put64(entries+40,100);put64(entries+128+32,101);},false,0);
+  // Dual-boot preference: "unixnu" wins over "userdata" in either order; duplicates fail.
+  auto setEntry=[](unsigned slot,uint64_t firstLba,uint64_t lastLba,const char *name){
+    uint8_t *e=entries+slot*128;memset(e,0,128);e[0]=1;e[16]=uint8_t(slot+2);
+    put64(e+32,firstLba);put64(e+40,lastLba);
+    for(size_t i=0;name[i];++i)e[56+2*i]=static_cast<uint8_t>(name[i]);
+  };
+  {
+    fixture();setEntry(0,8,200,"userdata");setEntry(1,201,506,"unixnu");userdata=201;checksums();
+    RootLayout layout;const char *why=nullptr;
+    assert(findRootLayout(&layout,&why) && layout.manifestStatus==0 && layout.userdataFirst==201 && layout.userdataLast==506);
+  }
+  {
+    fixture();setEntry(0,8,200,"unixnu");setEntry(1,201,506,"userdata");userdata=8;checksums();
+    RootLayout layout;const char *why=nullptr;
+    assert(findRootLayout(&layout,&why) && layout.manifestStatus==0 && layout.userdataFirst==8 && layout.userdataLast==200);
+  }
+  {
+    fixture();setEntry(0,32,506,"unixnu");userdata=32;checksums();
+    RootLayout layout;const char *why=nullptr;
+    assert(findRootLayout(&layout,&why) && layout.manifestStatus==0 && layout.userdataFirst==32 && layout.userdataLast==506);
+  }
+  auto expectFailWhy=[](const std::function<void()> &change,const char *expectedWhy){
+    fixture();change();checksums();RootLayout layout;const char *why=nullptr;
+    assert(!findRootLayout(&layout,&why) && why && !strcmp(why,expectedWhy) && layout.windows==0);
+  };
+  expectFailWhy([&]{setEntry(0,8,200,"unixnu");setEntry(1,201,506,"unixnu");},"duplicate unixnu partition");
+  expectFailWhy([&]{setEntry(0,8,100,"unixnu");setEntry(1,101,200,"userdata");setEntry(2,201,506,"userdata");},"duplicate userdata partition");
+  expectFailWhy([&]{setEntry(0,8,506,"unixnu2");},"no unixnu or userdata partition");
+  expectFailWhy([&]{setEntry(0,8,506,"other");},"no unixnu or userdata partition");
   expect([]{failRead=true;},false,0);
   expect([]{manifest[0]^=1;},true,1);
   expect([]{put32(manifest+12,5);},true,2);
