@@ -2068,6 +2068,29 @@ extern "C" int native_ufs_store_write (uint64_t rel, uint32_t blocks, const void
   return storeWrite (rel, blocks, src, true);
 }
 
+// Several runs of the store window written together (RamBlock's long writes): keeps up to kWritePipe in flight.
+extern "C" int native_ufs_store_writev (const NativeUfsStoreRun *runs, uint32_t count, int cached)
+{
+  if (storeMode () != 2 || !gStoreRegionBlocks || !runs || !count || count > 16) return 0;
+  if (!__atomic_load_n (&native_ufs_readv_enabled, __ATOMIC_ACQUIRE)) {
+    for (uint32_t i = 0; i < count; ++i)
+      if (!storeWrite (runs[i].rel, runs[i].blocks, runs[i].dst, !cached)) return 0;
+    return 1;
+  }
+  UfsWriteRun abs[16];
+  uint32_t total = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const NativeUfsStoreRun &r = runs[i];
+    if (!r.dst || !r.blocks || r.rel >= gStoreRegionBlocks || r.blocks > gStoreRegionBlocks - r.rel) return 0;
+    abs[i] = UfsWriteRun{gStoreRegionFirst + r.rel, r.blocks, r.dst};
+    total += r.blocks;
+  }
+  const uint64_t t0 = mach_absolute_time ();
+  const int ok = hostWriteRuns (0, abs, count, !cached) == kIOReturnSuccess ? 1 : 0;
+  storeAccount (&native_ufs_store_wr_ops, &native_ufs_store_wr_ticks, t0, 'w', total);
+  return ok;
+}
+
 // No forced unit access: the device may keep the blocks in its volatile write cache until native_ufs_store_sync. For a
 // write-back overlay, which makes its pages durable with a sync before it writes the bitmap blocks that name them.
 extern "C" int native_ufs_store_write_cached (uint64_t rel, uint32_t blocks, const void *src)
