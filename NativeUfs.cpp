@@ -1914,6 +1914,8 @@ struct StoreGeometry {
 };
 StoreGeometry gStoreGeometry;
 uint64_t gStoreRegionFirst, gStoreRegionBlocks;
+// Opt-in contiguous read experiment, set only when the validated store opens.
+static uint32_t gStoreStagedPipe = 0;
 // The diagnostic log (log=1): always the last 32 MiB of userdata, so the Data store's place does not depend on logging.
 constexpr uint64_t kLogReserveBlocks = 8192;
 // The log's export region: the 256 MiB just below the log window (the render server's pipeline caches, kits/sheng BootLog.c). It is
@@ -1969,6 +1971,9 @@ extern "C" int native_ufs_store_open (uint64_t blocks, uint64_t *firstLba, const
       uint64_t first = gStoreGeometry.last + 1 - reserve - blocks;
       if (storeMode () == 2 && !hostStoreOpen (first, blocks)) reason = "window refused";
       else {
+        uint32_t stagedPipe = 0;
+        if (!PE_parse_boot_argn ("native-ufs-store-staged-pipe", &stagedPipe, sizeof (stagedPipe))) stagedPipe = 0;
+        __atomic_store_n (&gStoreStagedPipe, stagedPipe == 1, __ATOMIC_RELEASE);
         gStoreRegionFirst = first;
         gStoreRegionBlocks = blocks;
         if (firstLba) *firstLba = first;
@@ -2007,6 +2012,11 @@ extern "C" int native_ufs_store_read (uint64_t rel, uint32_t blocks, void *dst)
   const uint64_t t0 = mach_absolute_time ();
   const uint32_t asked = blocks;
   int ok = 1;
+  if (__atomic_load_n (&gStoreStagedPipe, __ATOMIC_ACQUIRE)) {
+    ok = hostReadContiguous (0, gStoreRegionFirst + rel, blocks, dst, true) == kIOReturnSuccess;
+    storeAccount (&native_ufs_store_rd_ops, &native_ufs_store_rd_ticks, t0, 'r', asked);
+    return ok;
+  }
   while (blocks) {
     uint32_t chunk = blocks > kXferMax / 4096 ? static_cast<uint32_t> (kXferMax / 4096) : blocks;
     if (hostRead4k (0, gStoreRegionFirst + rel, chunk, dst) != kIOReturnSuccess) { ok = 0; break; }
@@ -3141,7 +3151,7 @@ extern "C" void native_ufs_stats_text (char *out, size_t size)
   }
   snprintf (out, size, "UFS direct=%llu staged=%llu busy=%llu long=%c/%u pauses=%llu/%lluus spins=%llu/%lluus yields=%llu "
             "done=%llu/%llu/%llu/%llu/%llu old=%llu/%x/%u takers=%u poison=%u/%x/%x irqs=%llu sleeps=%llu wakes=%llu/%lluus "
-            "max=%lluus timeouts=%llu win=%llu/%lluM/%llums wait=%llu/%llums vb=%llu vt=%llu/%llu/%llu/%llu/%llu/%llu vtc=%llu/%llu coh=%u/%d ah8=%u/%ums/0x%x",
+            "max=%lluus timeouts=%llu win=%llu/%lluM/%llums wait=%llu/%llums vb=%llu vt=%llu/%llu/%llu/%llu/%llu/%llu vtc=%llu/%llu coh=%u/%d ah8=%u/%ums/0x%x store_stage_pipe=%u/%llu",
             count (gDirectCommands), count (gStagedCommands), count (gBusyRetries), kind ? static_cast<char> (kind) : '-',
             __atomic_load_n (&gStoreMaxBlocks, __ATOMIC_RELAXED), count (gWaitPauses), us (count (gWaitPauseTicks)),
             static_cast<unsigned long long> (spins), us (spinTicks), count (gWaitYields), count (gWaitRange[0]), count (gWaitRange[1]),
@@ -3155,7 +3165,8 @@ extern "C" void native_ufs_stats_text (char *out, size_t size)
             gUfsCoherent ? 1U : 0U, static_cast<int> (gUfsCoherentProbed),
             __atomic_load_n (&gUfsAh8Cap, __ATOMIC_RELAXED),
             __atomic_load_n (&gUfsAh8Ms, __ATOMIC_RELAXED),
-            __atomic_load_n (&gUfsAh8Reg, __ATOMIC_RELAXED));
+            __atomic_load_n (&gUfsAh8Reg, __ATOMIC_RELAXED),
+            __atomic_load_n (&gStoreStagedPipe, __ATOMIC_ACQUIRE), count (gStoreStagedPipeBatches));
 }
 
 void NativeUfsBlock::free ()

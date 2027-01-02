@@ -339,7 +339,8 @@ static IOReturn hostScsiAwait (const UfsSlot &slot, uint8_t lun, uint32_t dataBy
   const uint8_t *rsp = slot.ucd + kRspOffset;
   *scsiStatus = (uint32_t (rsp[6]) << 8) | rsp[7];
   gRootDiagnostic.scsi = *scsiStatus;
-  gRootDiagnostic.residual = loadBe32 (rsp + 12);
+  const uint32_t residual = loadBe32 (rsp + 12);
+  gRootDiagnostic.residual = residual;  // diagnostics may be updated by another slot
   unsigned length = (unsigned (rsp[10]) << 8) | rsp[11];
   if (length) {
     unsigned senseLength = (unsigned (rsp[32]) << 8) | rsp[33];
@@ -350,7 +351,7 @@ static IOReturn hostScsiAwait (const UfsSlot &slot, uint8_t lun, uint32_t dataBy
     else if (senseLength >= 4 && ((sense[0] & 0x7f) == 0x72 || (sense[0] & 0x7f) == 0x73))
       gRootDiagnostic.sense = (uint32_t (sense[1] & 15) << 16) | (uint32_t (sense[2]) << 8) | sense[3];
   }
-  if (!*scsiStatus && ((rsp[1] & 0x60) || gRootDiagnostic.residual)) return hostProtocolError (6);
+  if (!*scsiStatus && ((rsp[1] & 0x60) || residual)) return hostProtocolError (6);
   IOReturn result = *scsiStatus == 0 ? kIOReturnSuccess : kIOReturnNotReady;
   gRootDiagnostic.result = static_cast<uint32_t> (result);
   return result;
@@ -643,6 +644,42 @@ static IOReturn hostReadRuns (uint8_t lun, const UfsReadRun *runs, unsigned coun
     }
   }
   return result;
+}
+
+static uint64_t gStoreStagedPipeBatches = 0;
+
+// Optional contiguous-store acceleration. Reuse the already bounded read-runs
+// engine, but only when the normal large request cannot use a direct PRD.
+// Do not split an eligible direct transfer, and never pipeline a panic read.
+static IOReturn hostReadContiguous (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst, bool enabled)
+{
+  if (!gHost.ready || !dst || !blocks || lba > 0xffffffffULL - (blocks - 1)) return kIOReturnBadArgument;
+  if (!enabled || gHostPanic || gSlotCount <= 2) return hostRead4k (lun, lba, blocks, dst);
+  constexpr uint32_t staged = kDataMax / 4096, maximum = kXferMax / 4096;
+  for (uint32_t done = 0; done < blocks;) {
+    const uint32_t remaining = blocks - done;
+    uint32_t chunk = remaining < maximum ? remaining : maximum;
+    uint8_t *at = static_cast<uint8_t *> (dst) + uint64_t (done) * 4096;
+    IOReturn status;
+    if (chunk > staged && !hostBuildPrdsToTable (at, uint64_t (chunk) * 4096, nullptr)) {
+      UfsReadRun runs[kReadPipe];
+      unsigned count = 0;
+      uint32_t offset = 0;
+      while (offset < chunk && count < kReadPipe) {
+        const uint32_t n = chunk - offset < staged ? chunk - offset : staged;
+        runs[count++] = UfsReadRun{lba + done + offset, n, at + uint64_t (offset) * 4096};
+        offset += n;
+      }
+      __atomic_fetch_add (&gStoreStagedPipeBatches, 1, __ATOMIC_RELAXED);
+      status = hostReadRuns (lun, runs, count);
+      chunk = offset;
+    } else {
+      status = hostRead4k (lun, lba + done, chunk, at);
+    }
+    if (status != kIOReturnSuccess) return status;
+    done += chunk;
+  }
+  return kIOReturnSuccess;
 }
 
 // ---- Persistent store and log windows ------------------------------------------------------------------------------
