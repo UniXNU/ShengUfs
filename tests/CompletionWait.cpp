@@ -91,5 +91,9 @@ int main ()
   assert (ufsAdaptiveSpinTicks (200, 0) == 200 && ufsAdaptiveSpinTicks (200, 5) == 200);
   assert (ufsAdaptiveSpinTicks (200, 6) == 0 && ufsAdaptiveSpinTicks (200, 16) == 0);
   assert (ufsWaitStep (kUfsWaitSpin, true, true, false, 0, ufsAdaptiveSpinTicks (200, 6)) == UfsWaitStep::Sleep);
+  // Configurable busy-slot cutoff preserves default (6) and allows explicit tuning (0 disables spin, 12 raises cutoff).
+  assert (ufsAdaptiveSpinTicks (200, 6, 12) == 200 && ufsAdaptiveSpinTicks (200, 11, 12) == 200);
+  assert (ufsAdaptiveSpinTicks (200, 12, 12) == 0 && ufsAdaptiveSpinTicks (200, 32, 12) == 0);
+  assert (ufsAdaptiveSpinTicks (200, 0, 0) == 0);
   puts ("PASS: spin, paced, sleep, long command, preemption, zero budget, no interrupt, masked, timeout and wait ranges");
 }
