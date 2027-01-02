@@ -1405,7 +1405,14 @@ static bool probeUfsCoherence (unsigned regionSlots, unsigned entries, bool wide
 // no request ran for UFS_QCOM_CLK_GATING_DELAY_MS_PERF. The link is in hibern8 by then (Auto-Hibern8). The board supplies the votes;
 // without native_ufs_bus_vote they are left as they are.
 extern "C" int native_ufs_bus_vote (int on) __attribute__((weak_import));
-constexpr uint64_t kBusIdleNs = 50000000;
+// While the system goes to sleep the wait is short: the CPUs stop soon after the last command, and votes left on would hold the memory's
+// clock up for the whole sleep.
+extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+constexpr uint64_t kBusIdleNs = 50000000, kBusSleepIdleNs = 2000000;
+static uint64_t hostBusWait (void)
+{
+  return &sheng_system_sleeping && __atomic_load_n (&sheng_system_sleeping, __ATOMIC_ACQUIRE) ? kBusSleepIdleNs : kBusIdleNs;
+}
 static volatile uint64_t gBusLastAbs = 0;
 static volatile uint32_t gBusOn = 1;
 static IOLock *gBusLock = nullptr;
@@ -1424,12 +1431,12 @@ static bool hostBusIdle (void)
   uint64_t ns = 0;
   const uint64_t last = __atomic_load_n (&gBusLastAbs, __ATOMIC_SEQ_CST), now = mach_absolute_time ();
   if (now > last) absolutetime_to_nanoseconds (now - last, &ns);
-  return ns >= kBusIdleNs && !(read32 (gHost.hc, 0x58) & __atomic_load_n (&gOutstanding, __ATOMIC_SEQ_CST));
+  return ns >= hostBusWait () && !(read32 (gHost.hc, 0x58) & __atomic_load_n (&gOutstanding, __ATOMIC_SEQ_CST));
 }
 
 static void hostBusRelease (thread_call_param_t, thread_call_param_t)
 {
-  if (!hostBusIdle ()) { hostBusArm (kBusIdleNs); return; }
+  if (!hostBusIdle ()) { hostBusArm (hostBusWait ()); return; }
   IOLockLock (gBusLock);
   __atomic_store_n (&gBusOn, 0U, __ATOMIC_SEQ_CST);
   // A command that came meanwhile saw the votes on, or waits for the lock and casts them again.
@@ -1441,7 +1448,7 @@ static void hostBusRelease (thread_call_param_t, thread_call_param_t)
   // Not there yet: the interconnect starts later than the disk. Any other error leaves the votes on for good: a transfer the resource
   // manager does not answer takes 200 ms, too long to repeat in front of commands.
   if (error == -ENODEV || error == -ENOENT) hostBusArm (20 * kBusIdleNs);
-  else if (!idle) hostBusArm (kBusIdleNs);
+  else if (!idle) hostBusArm (hostBusWait ());
   else if (error) IOLog ("native-ufs: bus votes stay on, error %d\n", error);
 }
 
@@ -1459,7 +1466,7 @@ static void hostBusHold (void)
     __atomic_store_n (&gBusOn, 1U, __ATOMIC_SEQ_CST);
   }
   IOLockUnlock (gBusLock);
-  if (cast && !error) hostBusArm (kBusIdleNs);
+  if (cast && !error) hostBusArm (hostBusWait ());
 }
 
 static void hostEnableBusVotes (void)
