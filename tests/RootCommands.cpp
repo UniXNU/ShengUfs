@@ -156,7 +156,12 @@ int main()
   for (Fault f: {Fault::Empty,Fault::Type,Fault::Tag,Fault::Lun,Fault::Residual,
                 Fault::Underflow,Fault::Oversize,Fault::SenseLength,Fault::Timeout,Fault::Fatal}) {
     reset(f); out.fill(0xa5);
-    assert(ufs_test_read(0,1,1,out.data())!=0);
+    const auto status=ufs_test_read(0,1,1,out.data());
+    assert(status!=0);
+    if (f==Fault::Timeout) {
+      assert(status==kIOReturnTimeout && gRootDiagnostic.command==1);
+      assert(now==10000000);   // READ(10) deadline in the fixture's virtual microseconds
+    }
     assert(std::all_of(out.begin(),out.end(),[](uint8_t x){return x==0xa5;}));
     assertQuarantined();
     assert(std::all_of(std::begin(gSlotIssuedAt),std::end(gSlotIssuedAt),[](uint64_t t){return t==0;}));   // an ended wait clears it
