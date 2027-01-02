@@ -58,15 +58,19 @@ static UfsRootPublicationResult ufsPublishRootWindows (Ops &ops, const UfsRootPl
   unsigned published = 0;
   for (unsigned position = 0; position < plan.count; ++position) {
     unsigned index = plan.order[position];
-    bool started = ops.start (index);
-    if (!started || !ops.wait (index)) {
+    if (!ops.start (index)) {
       // Keep already-started objects alive: their asynchronous clients may
       // still own I/O. Only discard windows that have never been published.
-      unsigned first = position + (started ? 1 : 0);
-      for (unsigned p = plan.count; p > first; --p) ops.discard (plan.order[p - 1]);
-      return { started ? UfsRootPhase::Media : UfsRootPhase::Start, index, published + (started ? 1U : 0U) };
+      for (unsigned p = plan.count; p > position; --p) ops.discard (plan.order[p - 1]);
+      return { UfsRootPhase::Start, index, published };
     }
     ++published;
+  }
+  // A driver's match can depend on a sibling window. Start all windows before
+  // waiting on media readiness.
+  for (unsigned position = 0; position < plan.count; ++position) {
+    unsigned index = plan.order[position];
+    if (!ops.wait (index)) return { UfsRootPhase::Media, index, published };
   }
   return { UfsRootPhase::Complete, plan.count, published };
 }

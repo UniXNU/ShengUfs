@@ -70,9 +70,9 @@ int main() {
     unsigned index=plan.order[position];if(waitFailure)ops.failWait=index;else ops.failStart=index;
     auto r=ufsPublishRootWindows(ops,plan);
     assert(r.index==index && r.phase==(waitFailure?UfsRootPhase::Media:UfsRootPhase::Start));
-    assert(ops.startOrder.size()==position+1 && r.published==position+unsigned(waitFailure));
+    assert(ops.startOrder.size()==(waitFailure?4U:position+1) && r.published==(waitFailure?4U:position));
     for(unsigned p=0;p<4;++p) {
-      unsigned i=plan.order[p];bool keep=p<position || (p==position && waitFailure);
+      unsigned i=plan.order[p];bool keep=waitFailure || p<position;
       assert(ops.allocated[i]==keep && ops.started[i]==keep && ops.attached[i]==keep);
     }
   }
@@ -82,5 +82,5 @@ int main() {
   {Iterator i{{&window}};i.valid=false;assert(!ufsMediaHasAncestor(i,&window));}
   {Iterator i{{&window}};i.invalidateOnNext=true;assert(!ufsMediaHasAncestor(i,&window));}
   {Iterator i; i.entries.assign(256,&media);i.entries.push_back(&window);assert(!ufsMediaHasAncestor(i,&window));}
-  puts("PASS: complete preparation or rollback, dispatch failure, SystemOS first/OS last, every start/media failure, no future publication, retained started devices, bounded valid ancestry");
+  puts("PASS: complete preparation or rollback, dispatch failure, SystemOS first/OS last, every start/media failure, all siblings started before media waits, retained started devices, bounded valid ancestry");
 }
